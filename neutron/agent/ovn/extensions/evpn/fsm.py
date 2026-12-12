@@ -120,6 +120,12 @@ class EvpnFSM:
     def _destroy(self, evpn, **kwargs):
         self.instances.pop(evpn.vrf, None)
 
+    def has_port_binding(self, vrf):
+        """Whether the EVPN port of the VRF is bound to this chassis."""
+        with _FSM_LOCK:
+            evpn = self.instances.get(vrf)
+            return evpn is not None and evpn.vni is not None
+
     def advance(self, event, vrf, **kwargs):
         """Drive FSM state transition for a VRF in response to an event."""
         with _FSM_LOCK:

@@ -314,6 +314,29 @@ class PortBindingLrpEvpnDeleteEventTestCase(BaseEvpnEventsTestCase):
         self._wait_for_advance()
         self.assertNotIn(vrf, self.fsm.instances)
 
+    def test_port_moves_to_another_chassis(self):
+        vni = 20002
+        vrf = self._create_evpn_lrp(vni, 'cc:dd:ee:ff:00:13')
+        self._wait_for_advance()
+        self.assertTrue(self.fsm.has_port_binding(vrf))
+
+        self.add_fake_chassis('other-host', name='other-chassis')
+        self.nb_api.ha_chassis_group_add_chassis(
+            f'hcg-evpn-{vni}', 'other-chassis', 200).execute(check_error=True)
+        # No ovn-controller runs for the other chassis: bind the port to it.
+        port = f'cr-lrp-to-evpn-{vni}'
+        self.sb_api.lsp_unbind(port).execute(check_error=True)
+        self.sb_api.lsp_bind(port, 'other-chassis').execute(check_error=True)
+
+        # The local ovn-controller may claim the port again, so look at the
+        # event instead of the FSM state.
+        released = mock.call(evpn_fsm.EVPNEvent.PORT_BINDING_DELETE, vrf)
+        common_utils.wait_until_true(
+            lambda: released in self.fsm_advance.mock_calls,
+            sleep=0.2,
+            timeout=5,
+            exception=AssertionError('The EVPN port was not released'))
+
     def test_delete_event_illegal_fsm_transition(self):
         vni = 20001
         mac = 'cc:dd:ee:ff:00:12'

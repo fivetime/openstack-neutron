@@ -35,15 +35,17 @@ class EVPNAgentEvent(row_event.RowEvent):
 class EVPNPortBindingEvent(EVPNAgentEvent):
     TABLE = 'Port_Binding'
 
-    def match_fn(self, event, row, old):
-        try:
-            chassis_name = row.chassis[0].name
-        except IndexError:
-            return False
-        return (chassis_name == self.chassis and
-                ovn_const.LR_OPTIONS_DR_VRF_NAME in row.options and
+    def _is_local(self, row):
+        return bool(row.chassis) and row.chassis[0].name == self.chassis
+
+    @staticmethod
+    def _is_evpn_port(row):
+        return (ovn_const.LR_OPTIONS_DR_VRF_NAME in row.options and
                 svc_const.EVPN_LRP_VNI_EXT_ID_KEY in row.external_ids and
                 svc_const.EVPN_LRP_VLAN_EXT_ID_KEY in row.external_ids)
+
+    def match_fn(self, event, row, old):
+        return self._is_local(row) and self._is_evpn_port(row)
 
 
 class PortBindingLrpEvpnCreateEvent(EVPNPortBindingEvent):
@@ -82,11 +84,31 @@ class PortBindingLrpEvpnCreateEvent(EVPNPortBindingEvent):
 
 
 class PortBindingLrpEvpnDeleteEvent(EVPNPortBindingEvent):
+    """The EVPN port is gone from this chassis.
+
+    Either the port was deleted, or it moved to another member of its HA
+    chassis group. OVN keeps the VRF on every member of the group, so after a
+    move there is no VRF deletion that would stop the advertisement.
+    """
+
     TABLE = 'Port_Binding'
-    EVENTS = (EVPNAgentEvent.ROW_DELETE,)
+    EVENTS = (EVPNAgentEvent.ROW_DELETE, EVPNAgentEvent.ROW_UPDATE)
+
+    def match_fn(self, event, row, old):
+        if event == self.ROW_DELETE:
+            return super().match_fn(event, row, old)
+        # NOTE: old.chassis is empty when the Chassis row was deleted in the
+        # same update (ovn-controller exited), so it cannot tell whether the
+        # port was bound here. run() asks the FSM instead.
+        return (hasattr(old, 'chassis') and
+                not self._is_local(row) and
+                self._is_evpn_port(row))
 
     def run(self, event, row, old):
         vrf = row.options[ovn_const.LR_OPTIONS_DR_VRF_NAME]
+        if event == self.ROW_UPDATE and not self.fsm.has_port_binding(vrf):
+            # The port moved between two other chassis.
+            return
         try:
             self.fsm.advance(evpn_fsm.EVPNEvent.PORT_BINDING_DELETE,
                              vrf)

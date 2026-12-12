@@ -203,6 +203,26 @@ class TestEvpnFSM(base.BaseTestCase):
         self.assertEqual(2, self.mock_executor.provision.call_count)
         self.mock_executor.deprovision.assert_called_once_with(evpn)
 
+    def test_has_port_binding(self):
+        vrf = 'vr0a1b2c3d-fff'
+        self.assertFalse(self.evpn_fsm.has_port_binding(vrf))
+        self.assertNotIn(vrf, self.evpn_fsm.instances)
+
+        self.evpn_fsm.advance(fsm.EVPNEvent.VRF_CREATE, vrf)
+        self.assertFalse(self.evpn_fsm.has_port_binding(vrf))
+
+        self.evpn_fsm.advance(
+            fsm.EVPNEvent.PORT_BINDING_CREATE,
+            vrf, mac='aa:bb:cc:dd:ee:ff', vni=10, vid=1)
+        self.assertTrue(self.evpn_fsm.has_port_binding(vrf))
+
+        # The port is still bound here while its VRF is gone.
+        self.evpn_fsm.advance(fsm.EVPNEvent.VRF_DELETE, vrf)
+        self.assertTrue(self.evpn_fsm.has_port_binding(vrf))
+
+        self.evpn_fsm.advance(fsm.EVPNEvent.PORT_BINDING_DELETE, vrf)
+        self.assertFalse(self.evpn_fsm.has_port_binding(vrf))
+
     def test_replay_end_deletes_stale_fsm_instance(self):
         vrf1, vrf2 = 'vr0a1b2c3d-eee', 'vr1a2b3c3d-fff'
         evpn = fsm.EVPNInstance(vrf1)

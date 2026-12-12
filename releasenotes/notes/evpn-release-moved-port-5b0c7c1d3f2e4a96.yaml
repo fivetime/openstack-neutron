@@ -1,0 +1,8 @@
+---
+fixes:
+  - |
+    The ``ovn-evpn`` extension of the OVN agent now withdraws the routes of an
+    EVPN router when its gateway port moves to another chassis. Newer OVN
+    versions keep the VRF on every member of the HA chassis group, so the
+    previous gateway kept advertising the same routes as the new one after a
+    failover.

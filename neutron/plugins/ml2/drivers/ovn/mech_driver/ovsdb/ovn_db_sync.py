@@ -46,6 +46,12 @@ from neutron.services.segments import db as segments_db
 
 LOG = log.getLogger(__name__)
 
+ROUTER_PORT_OWNERS = [constants.DEVICE_OWNER_ROUTER_INTF,
+                      constants.DEVICE_OWNER_ROUTER_GW,
+                      constants.DEVICE_OWNER_DVR_INTERFACE,
+                      constants.DEVICE_OWNER_ROUTER_HA_INTF,
+                      constants.DEVICE_OWNER_HA_REPLICATED_INT]
+
 
 class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
     """Synchronizer class for NB."""
@@ -141,6 +147,56 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
         # updates as needed.
         self._ovn_client.create_port(ctx, port)
 
+    # NOTE: neutron-server keeps working while the databases are compared, and
+    # the Neutron database is read before the OVN one. A resource created in
+    # between is in OVN but not in what was read from Neutron. Neutron commits
+    # a resource before it writes it to OVN, so reading Neutron again tells a
+    # new resource from a stale one.
+    def _get_new_ids(self, getter, ctx, ids):
+        """Return the IDs that are in the Neutron database by now.
+
+        :param getter: the plugin method that lists the resources.
+        :param ctx: neutron_lib.context.
+        :param ids: IDs found in OVN but not in the first Neutron read.
+        """
+        ids = set(ids)
+        if not ids:
+            return set()
+        new_ids = ids & {res['id'] for res in
+                         getter(ctx, filters={'id': list(ids)})}
+        if new_ids:
+            LOG.info('Resources created during the sync, not removing them '
+                     'from OVN: %s', sorted(new_ids))
+        return new_ids
+
+    def _get_new_ports(self, ctx, port_ids):
+        def _get_lsp_ports(ctx, filters):
+            return [port for port in
+                    self.core_plugin.get_ports(ctx, filters=filters)
+                    if not utils.is_lsp_ignored(port)]
+
+        return self._get_new_ids(_get_lsp_ports, ctx, port_ids)
+
+    def _get_new_routers(self, ctx, router_ids):
+        def _get_ovn_routers(ctx, filters):
+            return [router for router in
+                    self.l3_plugin.get_routers(ctx, filters=filters)
+                    if utils.is_ovn_provider_router(router)]
+
+        return self._get_new_ids(_get_ovn_routers, ctx, router_ids)
+
+    def _get_new_router_ports(self, ctx, del_lrouter_ports_list):
+        routers = {info['port']: info['lrouter']
+                   for info in del_lrouter_ports_list}
+
+        def _get_router_ports(ctx, filters):
+            return [port for port in
+                    self.core_plugin.get_ports(ctx, filters=filters)
+                    if port['device_owner'] in ROUTER_PORT_OWNERS and
+                    port['device_id'] == routers.get(port['id'])]
+
+        return self._get_new_ids(_get_router_ports, ctx, routers)
+
     def sync_port_groups(self, ctx):
         """Sync Port Groups between neutron and NB.
 
@@ -160,6 +216,7 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
             neutron_pgs.add(ovn_const.OVN_DROP_PORT_GROUP_NAME)
 
         ovn_pgs = set()
+        unknown_sgs = {}
         port_groups = (
             self.ovn_nb_api.db_list_rows('Port_Group').execute() or [])
         for pg in port_groups:
@@ -168,9 +225,15 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
             if (ovn_const.OVN_SG_EXT_ID_KEY in pg.external_ids or
                     pg.name == ovn_const.OVN_DROP_PORT_GROUP_NAME):
                 ovn_pgs.add(pg.name)
+                if pg.name not in neutron_pgs:
+                    unknown_sgs[
+                        pg.external_ids[ovn_const.OVN_SG_EXT_ID_KEY]] = pg.name
 
         add_pgs = neutron_pgs.difference(ovn_pgs)
         remove_pgs = ovn_pgs.difference(neutron_pgs)
+        remove_pgs.difference_update(
+            utils.ovn_port_group_name(sg_id) for sg_id in self._get_new_ids(
+                self.core_plugin.get_security_groups, ctx, unknown_sgs))
 
         if add_pgs or remove_pgs:
             LOG.warning('Number of Port Groups to add: %d, remove: %d',
@@ -280,6 +343,13 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
         self.ovn_log_driver.add_logging_options_to_acls(neutron_default_acls,
                                                         ctx)
         ovn_acls = self._get_acls_from_port_groups()
+        id_key = ovn_const.OVN_SG_RULE_EXT_ID_KEY
+        neutron_rules = {acl[id_key] for acl in neutron_acls}
+        new_rules = self._get_new_ids(
+            self.core_plugin.get_security_group_rules, ctx,
+            {acl[id_key] for acl in ovn_acls if id_key in acl} - neutron_rules)
+        ovn_acls = [acl for acl in ovn_acls
+                    if acl.get(id_key) not in new_rules]
         # Sort the acls in the ovn database according to the security
         # group rule id for easy comparison in the future.
         ovn_acls.sort(key=lambda x: x.get(
@@ -1020,6 +1090,95 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
                         external_ip=nat['external_ip'],
                         type='snat'))
 
+    def _get_router_routes_and_snats(self, ctx, router):
+        """Get the gateway routes and the SNATs a Neutron router needs."""
+        routes = []
+        snats = []
+        gw_infos = [gw_info for gw_port in
+                    self._ovn_client._get_router_gw_ports(ctx, router['id'])
+                    for gw_info in
+                    self._ovn_client._get_gw_info(ctx, gw_port)]
+
+        # Only make one call outside of for() loop
+        cidrs = self._ovn_client._get_snat_cidrs_for_external_router(
+            ctx, router['id'])
+
+        for gw_info in gw_infos:
+            if gw_info.gateway_ip:
+                routes.append(
+                    {'destination': gw_info.ip_prefix,
+                     'nexthop': gw_info.gateway_ip,
+                     'external_ids': {
+                         ovn_const.OVN_ROUTER_IS_EXT_GW: 'true',
+                         ovn_const.OVN_SUBNET_EXT_ID_KEY: gw_info.subnet_id}})
+            if gw_info.ip_version == constants.IP_VERSION_6:
+                continue
+            if not (gw_info.router_ip and utils.is_snat_enabled(router)):
+                continue
+            for cidr in cidrs:
+                snats.append({'logical_ip': cidr,
+                              'external_ip': gw_info.router_ip,
+                              'type': 'snat'})
+        return {'routes': routes, 'snats': snats}
+
+    def _get_routers_fips_and_pfs(self, ctx, router_ids):
+        """Get the floating IPs and port forwardings of Neutron routers."""
+        fips = {router_id: [] for router_id in router_ids}
+        fips_pfs = {router_id: [] for router_id in router_ids}
+        for fip in self.l3_plugin.get_floatingips(
+                ctx, {'router_id': list(router_ids)}):
+            fips[fip['router_id']].append(fip)
+            if self.pf_plugin:
+                fips_pfs[fip['router_id']].extend(
+                    self.pf_plugin.get_floatingip_port_forwardings(
+                        ctx, fip['id']))
+        return fips, fips_pfs
+
+    def _keep_new_router_resources(self, ctx, update_sroutes_list,
+                                   update_snats_list, update_fips_list,
+                                   update_pfs_list):
+        """Do not delete what was added to a router during the sync.
+
+        Read again from Neutron the routers that have something to delete and
+        take out of the "del" lists what Neutron has by now. See the note above
+        _get_new_ids().
+        """
+        router_ids = {
+            update['id'] for update in (
+                update_sroutes_list + update_snats_list + update_fips_list +
+                update_pfs_list) if update['del']}
+        if not router_ids:
+            return
+
+        routers = {router['id']: router for router in
+                   self.l3_plugin.get_routers(
+                       ctx, filters={'id': list(router_ids)})
+                   if router['id'] in router_ids}
+        extends = {router_id: self._get_router_routes_and_snats(ctx, router)
+                   for router_id, router in routers.items()}
+        fips, fips_pfs = self._get_routers_fips_and_pfs(ctx, routers)
+
+        for update in update_sroutes_list:
+            if update['del'] and update['id'] in routers:
+                db_routes = (routers[update['id']].get('routes', []) +
+                             extends[update['id']]['routes'])
+                update['del'] = self._calculate_routes_differences(
+                    update['del'], db_routes)[1]
+        for update in update_snats_list:
+            if update['del'] and update['id'] in routers:
+                update['del'] = helpers.diff_list_of_dict(
+                    update['del'], extends[update['id']]['snats'])[1]
+        for update in update_fips_list:
+            if update['del'] and update['id'] in routers:
+                update['del'] = self._calculate_fips_differences(
+                    update['del'], [], fips[update['id']])[1]
+        for update in update_pfs_list:
+            if update['del'] and update['id'] in routers:
+                db_fip_ids = {pf['floatingip_id']
+                              for pf in fips_pfs[update['id']]}
+                update['del'] = [fip_id for fip_id in update['del']
+                                 if fip_id not in db_fip_ids]
+
     def sync_routers_and_rports(self, ctx):
         """Sync Routers between neutron and NB.
 
@@ -1051,59 +1210,15 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
             if not utils.is_ovn_provider_router(router):
                 continue
             db_routers[router['id']] = router
-            db_extends[router['id']] = {}
-            db_extends[router['id']]['routes'] = []
-            db_extends[router['id']]['snats'] = []
-            db_extends[router['id']]['fips'] = []
-            db_extends[router['id']]['fips_pfs'] = []
+            db_extends[router['id']] = self._get_router_routes_and_snats(
+                ctx, router)
 
-            gw_infos = [gw_info for gw_port in
-                        self._ovn_client._get_router_gw_ports(ctx,
-                            router['id'])
-                        for gw_info in
-                        self._ovn_client._get_gw_info(ctx, gw_port)]
-
-            # Only make one call outside of for() loop
-            cidrs = (self._ovn_client._get_snat_cidrs_for_external_router(ctx,
-                     router['id']))
-
-            for gw_info in gw_infos:
-                if gw_info.gateway_ip:
-                    db_extends[router['id']]['routes'].append(
-                        {'destination': gw_info.ip_prefix,
-                         'nexthop': gw_info.gateway_ip,
-                         'external_ids': {
-                             ovn_const.OVN_ROUTER_IS_EXT_GW: 'true',
-                             ovn_const.OVN_SUBNET_EXT_ID_KEY:
-                             gw_info.subnet_id}})
-                if gw_info.ip_version == constants.IP_VERSION_6:
-                    continue
-                if not (gw_info.router_ip and
-                        utils.is_snat_enabled(router)):
-                    continue
-                for cidr in cidrs:
-                    db_extends[router['id']]['snats'].append({
-                        'logical_ip': cidr,
-                        'external_ip': gw_info.router_ip,
-                        'type': 'snat'})
-
-        fips = self.l3_plugin.get_floatingips(
-            ctx, {'router_id': list(db_routers.keys())})
-        for fip in fips:
-            db_extends[fip['router_id']]['fips'].append(fip)
-            if not self.pf_plugin:
-                continue
-            fip_pfs = self.pf_plugin.get_floatingip_port_forwardings(
-                ctx, fip['id'])
-            for fip_pf in fip_pfs:
-                db_extends[fip['router_id']]['fips_pfs'].append(fip_pf)
+        fips, fips_pfs = self._get_routers_fips_and_pfs(ctx, db_routers)
+        for router_id, db_extend in db_extends.items():
+            db_extend['fips'] = fips[router_id]
+            db_extend['fips_pfs'] = fips_pfs[router_id]
         interfaces = self.l3_plugin._get_sync_interfaces(
-            ctx, list(db_routers.keys()),
-            [constants.DEVICE_OWNER_ROUTER_INTF,
-             constants.DEVICE_OWNER_ROUTER_GW,
-             constants.DEVICE_OWNER_DVR_INTERFACE,
-             constants.DEVICE_OWNER_ROUTER_HA_INTF,
-             constants.DEVICE_OWNER_HA_REPLICATED_INT])
+            ctx, list(db_routers.keys()), ROUTER_PORT_OWNERS)
         for interface in interfaces:
             db_router_ports[interface['id']] = interface
             networks, ipv6_ra_configs = (
@@ -1169,6 +1284,18 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
             update_snats_list.append({'id': lrouter['name'],
                                       'add': add_snats,
                                       'del': del_snats})
+
+        new_routers = self._get_new_routers(
+            ctx, [lrouter['name'] for lrouter in del_lrouters_list])
+        del_lrouters_list = [lrouter for lrouter in del_lrouters_list
+                             if lrouter['name'] not in new_routers]
+        new_router_ports = self._get_new_router_ports(
+            ctx, del_lrouter_ports_list)
+        del_lrouter_ports_list = [lrport for lrport in del_lrouter_ports_list
+                                  if lrport['port'] not in new_router_ports]
+        self._keep_new_router_resources(
+            ctx, update_sroutes_list, update_snats_list, update_fips_list,
+            update_pfs_list)
 
         lrouters_names = {lr['name'] for lr in lrouters}
         for r_id, router in db_routers.items():
@@ -1501,6 +1628,7 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
         db_ports = {port['id']: port for port in
                     self.core_plugin.get_ports(ctx) if not
                     utils.is_lsp_ignored(port)}
+        db_port_ids = set(db_ports)
 
         ovn_all_dhcp_options = self.ovn_nb_api.get_all_dhcp_options()
         db_network_cache = dict(db_networks)
@@ -1550,6 +1678,23 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
                 del db_networks[lswitch['name']]
             else:
                 del_lswitchs_list.append(lswitch)
+
+        new_networks = self._get_new_ids(
+            self.core_plugin.get_networks, ctx,
+            [utils.get_neutron_name(ls['name']) for ls in del_lswitchs_list])
+        del_lswitchs_list = [
+            ls for ls in del_lswitchs_list
+            if utils.get_neutron_name(ls['name']) not in new_networks]
+        unknown_ports = {lport['port'] for lport in del_lports_list}
+        for dhcp_opts in (ovn_all_dhcp_options['ports_v4'],
+                          ovn_all_dhcp_options['ports_v6']):
+            unknown_ports.update(set(dhcp_opts) - db_port_ids)
+        new_ports = self._get_new_ports(ctx, unknown_ports)
+        del_lports_list = [lport for lport in del_lports_list
+                           if lport['port'] not in new_ports]
+        for port_id in new_ports:
+            ovn_all_dhcp_options['ports_v4'].pop(port_id, None)
+            ovn_all_dhcp_options['ports_v6'].pop(port_id, None)
 
         for network in db_networks.values():
             LOG.warning("Network found in Neutron but not in "

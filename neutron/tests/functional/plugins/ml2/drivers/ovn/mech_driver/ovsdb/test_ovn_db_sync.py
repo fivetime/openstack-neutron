@@ -2085,6 +2085,146 @@ class TestOvnNbSync(base.TestOVNFunctionalBase):
             stateless = strutils.bool_from_string(nat['options']['stateless'])
             self.assertEqual(value, stateless)
 
+    def _sync_while_creating(self, ovn_read, create, sync):
+        """Sync the NB DB while neutron-server creates resources.
+
+        :param ovn_read: the NB API method the sync reads OVN with, after it
+                         read Neutron.
+        :param create: called once, right before the sync reads OVN.
+        :param sync: the name of the sync method to test.
+        """
+        nb_synchronizer = ovn_db_sync.OvnNbSynchronizer(
+            self.plugin, self.mech_driver,
+            n_lib_ovn_const.OVN_DB_SYNC_MODE_REPAIR)
+        real_read = getattr(nb_synchronizer.ovn_nb_api, ovn_read)
+        created = []
+
+        def _read(*args, **kwargs):
+            if not created:
+                created.append(True)
+                create()
+            return real_read(*args, **kwargs)
+
+        with mock.patch.object(nb_synchronizer.ovn_nb_api, ovn_read,
+                               side_effect=_read):
+            getattr(nb_synchronizer, sync)(context.get_admin_context())
+        self.assertTrue(created)
+
+    def _create_security_group(self, name):
+        req = self.new_create_request(
+            'security-groups', {'security_group': {'name': name}})
+        return self.deserialize(
+            self.fmt, req.get_response(self.api))['security_group']
+
+    def test_sync_acls_rule_created_during_sync(self):
+        sg = self._create_security_group('sg1')
+        stale_rule = self._create_security_group_rule(
+            sg['id'], 'ingress', 8050)
+        with db_api.CONTEXT_WRITER.using(self.ctx):
+            self.plugin._get_security_group_rule(
+                self.ctx, stale_rule).delete()
+        self._validate_acls(should_match=False)
+
+        self._sync_while_creating(
+            'db_list_rows',
+            lambda: self._create_security_group_rule(
+                sg['id'], 'ingress', 8051),
+            'sync_acls')
+        # The new rule is kept and the stale one is removed.
+        self._validate_acls()
+
+    def test_sync_port_groups_created_during_sync(self):
+        sgs = []
+        self._sync_while_creating(
+            'db_list_rows',
+            lambda: sgs.append(self._create_security_group('sg1')),
+            'sync_port_groups')
+        pg_names = {pg.name for pg in
+                    self.nb_api.tables['Port_Group'].rows.values()}
+        self.assertIn(utils.ovn_port_group_name(sgs[0]['id']), pg_names)
+        self._validate_acls()
+
+    def test_sync_networks_and_ports_created_during_sync(self):
+        net1 = self._make_network(self.fmt, 'n1', True)['network']
+        self._create_subnet(self.fmt, net1['id'], '10.0.0.0/24')
+        nets = []
+        ports = []
+
+        def _create():
+            nets.append(self._make_network(self.fmt, 'n2', True)['network'])
+            port = self._make_port(
+                self.fmt, net1['id'], name='p1',
+                device_owner='compute:None')['port']
+            data = {'port': {'extra_dhcp_opts': [
+                {'ip_version': 4, 'opt_name': 'mtu', 'opt_value': '1200'}]}}
+            self.new_update_request(
+                'ports', data, port['id']).get_response(self.api)
+            ports.append(port)
+
+        self._sync_while_creating(
+            'get_all_dhcp_options', _create,
+            'sync_networks_ports_and_dhcp_opts')
+        self.assertIsNotNone(
+            self.nb_api.lookup('Logical_Switch', utils.ovn_name(nets[0]['id']),
+                               default=None))
+        lsp = self.nb_api.lookup('Logical_Switch_Port', ports[0]['id'],
+                                 default=None)
+        self.assertIsNotNone(lsp)
+        self.assertEqual(1, len(lsp.dhcpv4_options))
+        self.assertEqual('1200', lsp.dhcpv4_options[0].options['mtu'])
+
+    def test_sync_router_resources_created_during_sync(self):
+        net_ext = self._make_network(
+            self.fmt, 'ext', True, as_admin=True,
+            arg_list=('router:external',),
+            **{'router:external': True})['network']
+        self._create_subnet(self.fmt, net_ext['id'], '20.0.0.0/24')
+        net_int = self._make_network(self.fmt, 'int', True)['network']
+        self._create_subnet(self.fmt, net_int['id'], '10.10.0.0/24')
+        port = self._make_port(self.fmt, net_int['id'])['port']
+        router1 = self.l3_plugin.create_router(self.context, {'router': {
+            'name': 'r1', 'admin_state_up': True,
+            'project_id': self._project_id}})
+        created = {}
+
+        def _create():
+            created['router'] = self.l3_plugin.create_router(
+                self.context, {'router': {
+                    'name': 'r2', 'admin_state_up': True,
+                    'project_id': self._project_id}})
+            rtr_port = self._make_port(
+                self.fmt, net_int['id'],
+                fixed_ips=[{'ip_address': '10.10.0.1'}])['port']
+            self.l3_plugin.update_router(
+                self.context, router1['id'],
+                {'router': {'external_gateway_info': {
+                    'enable_snat': True, 'network_id': net_ext['id']}}})
+            self.l3_plugin.add_router_interface(
+                self.context, router1['id'], {'port_id': rtr_port['id']})
+            self.l3_plugin.update_router(
+                self.context, router1['id'], {'router': {'routes': [
+                    {'destination': '30.0.0.0/24',
+                     'nexthop': '10.10.0.200'}]}})
+            created['rtr_port'] = rtr_port
+            created['fip'] = self._create_floatingip(
+                net_ext['id'], port['id'])
+
+        self._sync_while_creating(
+            'get_all_logical_routers_with_rports', _create,
+            'sync_routers_and_rports')
+        self.assertIsNotNone(self.nb_api.lookup(
+            'Logical_Router', utils.ovn_name(created['router']['id']),
+            default=None))
+        lrouter = self.nb_api.lookup(
+            'Logical_Router', utils.ovn_name(router1['id']))
+        self.assertIn(utils.ovn_lrouter_port_name(created['rtr_port']['id']),
+                      [lrp.name for lrp in lrouter.ports])
+        self.assertEqual(2, len(lrouter.ports))
+        self.assertEqual({'0.0.0.0/0', '30.0.0.0/24'},
+                         {route.ip_prefix for route in lrouter.static_routes})
+        self.assertEqual(['dnat_and_snat', 'snat'],
+                         sorted(nat.type for nat in lrouter.nat))
+
 
 class TestOvnSbSync(base.TestOVNFunctionalBase):
 

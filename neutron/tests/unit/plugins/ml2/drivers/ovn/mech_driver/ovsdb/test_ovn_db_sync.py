@@ -555,11 +555,9 @@ class TestOvnNbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
             return_value=self.security_groups)
 
         def get_security_group_rules(context, filters=None):
-            rules = []
-            for rule in self.security_group_rules:
-                if filters['security_group_id'] == rule['security_group_id']:
-                    rules.append(rule)
-            return rules
+            return [rule for rule in self.security_group_rules
+                    if all(rule[key] in values
+                           for key, values in filters.items())]
 
         core_plugin.get_security_group_rules = mock.MagicMock(
             side_effect=get_security_group_rules)
@@ -620,7 +618,9 @@ class TestOvnNbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
         ovn_client._get_gw_info.side_effect = self._fake_get_gw_info
         # end of router-sync block
         l3_plugin.get_floatingips = mock.Mock()
-        l3_plugin.get_floatingips.return_value = self.floating_ips
+        l3_plugin.get_floatingips.side_effect = lambda ctx, filters=None: [
+            fip for fip in self.floating_ips
+            if not filters or fip['router_id'] in filters['router_id']]
         pf_plugin.get_floatingip_port_forwardings = mock.Mock(return_value=[])
         ovn_api.get_all_logical_switches_with_ports = mock.Mock()
         ovn_api.get_all_logical_switches_with_ports.return_value = (
@@ -704,11 +704,11 @@ class TestOvnNbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
         ovn_api.delete_dhcp_options = mock.Mock()
         ovn_nb_synchronizer._ovn_client.get_port_dns_records = mock.Mock()
         ovn_nb_synchronizer._ovn_client.get_port_dns_records.return_value = {}
+        gw_ports = {
+            router['id']: [port] for router, port in
+            zip(self.routers, self.get_sync_router_ports)}
         ovn_nb_synchronizer._ovn_client._get_router_gw_ports.side_effect = (
-            [self.get_sync_router_ports[0]],
-            [self.get_sync_router_ports[1]],
-            [self.get_sync_router_ports[2]],
-        )
+            lambda ctx, router_id: gw_ports[router_id])
 
     def _test_ovn_nb_sync_helper(self, ovn_nb_synchronizer,
                                  networks, ports,
@@ -1518,6 +1518,106 @@ class TestSyncFipDnatRules(test_mech_driver.OVNMechanismDriverTestCase):
         self.synchronizer.sync_fip_dnat_rules()
 
         self.nb_api.db_set.assert_not_called()
+
+
+class TestResourcesCreatedDuringSync(
+        test_mech_driver.OVNMechanismDriverTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.synchronizer = ovn_db_sync.OvnNbSynchronizer(
+            self.plugin, self.mech_driver, 'repair')
+        self.synchronizer.core_plugin = mock.Mock()
+        self.synchronizer.l3_plugin = mock.Mock()
+        self.ctx = mock.Mock()
+
+    def test__get_new_ids(self):
+        getter = mock.Mock(return_value=[{'id': 'new'}, {'id': 'other'}])
+        self.assertEqual(
+            {'new'},
+            self.synchronizer._get_new_ids(getter, self.ctx,
+                                           ['new', 'stale']))
+        getter.assert_called_once_with(self.ctx, filters={'id': mock.ANY})
+        self.assertCountEqual(['new', 'stale'],
+                              getter.call_args.kwargs['filters']['id'])
+
+    def test__get_new_ids_nothing_unknown(self):
+        getter = mock.Mock()
+        self.assertEqual(
+            set(), self.synchronizer._get_new_ids(getter, self.ctx, []))
+        getter.assert_not_called()
+
+    def test__get_new_ports_ignores_fip_ports(self):
+        self.synchronizer.core_plugin.get_ports.return_value = [
+            {'id': 'p1', 'device_owner': ''},
+            {'id': 'p2', 'device_owner': const.DEVICE_OWNER_FLOATINGIP}]
+        self.assertEqual(
+            {'p1'},
+            self.synchronizer._get_new_ports(self.ctx, ['p1', 'p2', 'p3']))
+
+    def test__get_new_router_ports(self):
+        self.synchronizer.core_plugin.get_ports.return_value = [
+            {'id': 'new', 'device_id': 'r1',
+             'device_owner': const.DEVICE_OWNER_ROUTER_INTF},
+            # The port was removed from the router but not deleted.
+            {'id': 'detached', 'device_id': '', 'device_owner': ''},
+            {'id': 'moved', 'device_id': 'r2',
+             'device_owner': const.DEVICE_OWNER_ROUTER_INTF}]
+        self.assertEqual(
+            {'new'},
+            self.synchronizer._get_new_router_ports(
+                self.ctx, [{'port': port_id, 'lrouter': 'r1'}
+                           for port_id in ('new', 'detached', 'moved')]))
+
+    def test__keep_new_router_resources(self):
+        def _route(destination):
+            return {'destination': destination, 'nexthop': '10.0.0.9',
+                    'external_ids': {ovn_const.OVN_LRSR_EXT_ID_KEY: 'true'}}
+
+        def _snat(logical_ip):
+            return {'logical_ip': logical_ip, 'external_ip': '20.0.0.2',
+                    'type': 'snat'}
+
+        def _nat(logical_ip):
+            return {'logical_ip': logical_ip, 'external_ip': '20.0.0.3'}
+
+        def _update(stale, new):
+            # The second router was deleted from Neutron during the sync.
+            return [{'id': 'r1', 'add': [], 'del': [stale, new]},
+                    {'id': 'r2', 'add': [], 'del': [stale]}]
+
+        sync = self.synchronizer
+        sync.l3_plugin.get_routers.return_value = [
+            {'id': 'r1', 'routes': [
+                {'destination': '30.0.0.0/24', 'nexthop': '10.0.0.9'}]}]
+        sync.l3_plugin.get_floatingips.return_value = [
+            {'id': 'new-fip', 'router_id': 'r1',
+             'fixed_ip_address': '10.0.0.4',
+             'floating_ip_address': '20.0.0.3'}]
+        sync.pf_plugin = mock.Mock()
+        sync.pf_plugin.get_floatingip_port_forwardings.return_value = [
+            {'floatingip_id': 'new-fip'}]
+        routes = _update(_route('40.0.0.0/24'), _route('30.0.0.0/24'))
+        snats = _update(_snat('10.1.0.0/24'), _snat('10.0.0.0/24'))
+        fips = _update(_nat('10.0.0.5'), _nat('10.0.0.4'))
+        pfs = _update('stale-fip', 'new-fip')
+        with mock.patch.object(
+                sync, '_get_router_routes_and_snats',
+                return_value={'routes': [],
+                              'snats': [_snat('10.0.0.0/24')]}):
+            sync._keep_new_router_resources(
+                self.ctx, routes, snats, fips, pfs)
+        for updates, stale in ((routes, _route('40.0.0.0/24')),
+                               (snats, _snat('10.1.0.0/24')),
+                               (fips, _nat('10.0.0.5')),
+                               (pfs, 'stale-fip')):
+            self.assertEqual([stale], updates[0]['del'])
+            self.assertEqual([stale], updates[1]['del'])
+
+    def test__keep_new_router_resources_nothing_to_delete(self):
+        self.synchronizer._keep_new_router_resources(
+            self.ctx, [{'id': 'r1', 'add': ['route'], 'del': []}], [], [], [])
+        self.synchronizer.l3_plugin.get_routers.assert_not_called()
 
 
 class TestSyncFipDistributedNat(test_mech_driver.OVNMechanismDriverTestCase):

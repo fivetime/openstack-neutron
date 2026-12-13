@@ -6,5 +6,5 @@ fixes:
     while the tool compares both databases. Previously, a security group rule
     created at that moment, for example, lost its ACL until the next
     synchronization. The same applied to networks, ports, security groups,
-    routers, router ports, static routes, SNATs, floating IPs and port
-    forwardings.
+    routers, router ports, static routes, SNATs, floating IPs, port
+    forwardings and EVPN routers.

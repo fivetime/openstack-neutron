@@ -138,15 +138,14 @@ class EvpnOvnSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
     _required_ml2_ext_drivers: list[str] = []
     _sync_order = 1
 
-    def do_sync(self):
-        LOG.debug('OVN-NB Sync EVPN started @ %s', str(datetime.now()))
-        ctx = context.get_admin_context()
+    @staticmethod
+    def _get_expected_names(db_instances, db_advertised_ports):
+        """Get the names of the OVN rows that EVPN needs.
 
-        db_helper = evpn_db.EVPNDbHelper()
-        db_instances = db_helper.get_all_evpn_l3_instances(ctx)
-        db_advertised_ports = db_helper.get_all_evpn_advertised_ports(ctx)
-
-        db_routers = {}
+        :returns: sets of Logical_Switch, HA_Chassis_Group,
+                  Logical_Router_Port, Logical_Switch_Port and advertised
+                  Logical_Router_Port names.
+        """
         expected_ls = set()
         expected_hcg = set()
         expected_lrp = set()
@@ -154,15 +153,27 @@ class EvpnOvnSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
         for inst in db_instances:
             router_id = inst['router_id']
             vni = inst['vni']
-            db_routers[router_id] = inst
             expected_ls.add(evpn_helpers.evpn_ls_name(vni))
             expected_hcg.add(evpn_helpers.evpn_hcg_name(router_id))
             expected_lrp.add(evpn_helpers.evpn_lrp_name(router_id, vni))
             expected_lsp.add(evpn_helpers.evpn_lsp_name(router_id, vni))
-
         expected_advertised = {
             utils.ovn_lrouter_port_name(port_id)
             for port_id in db_advertised_ports}
+        return (expected_ls, expected_hcg, expected_lrp, expected_lsp,
+                expected_advertised)
+
+    def do_sync(self):
+        LOG.debug('OVN-NB Sync EVPN started @ %s', str(datetime.now()))
+        ctx = context.get_admin_context()
+
+        db_helper = evpn_db.EVPNDbHelper()
+        db_instances = db_helper.get_all_evpn_l3_instances(ctx)
+        db_advertised_ports = db_helper.get_all_evpn_advertised_ports(ctx)
+        db_routers = {inst['router_id']: inst for inst in db_instances}
+        (expected_ls, expected_hcg, expected_lrp, expected_lsp,
+         expected_advertised) = self._get_expected_names(
+             db_instances, db_advertised_ports)
 
         ovn_ls = {
             row.name for row in self.ovn_nb_api.db_find_rows(
@@ -218,6 +229,19 @@ class EvpnOvnSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
         orphan_hcg = ovn_hcg - expected_hcg
         orphan_lsp = ovn_lsp - expected_lsp
         orphan_advertised = ovn_advertised - expected_advertised
+
+        if any((orphan_ls, orphan_hcg, orphan_lsp, orphan_advertised)):
+            # neutron-server may have created these after the first read. It
+            # commits to the Neutron DB before writing to OVN, so a second
+            # read tells a new row from an orphan.
+            new_ls, new_hcg, _lrp, new_lsp, new_advertised = (
+                self._get_expected_names(
+                    db_helper.get_all_evpn_l3_instances(ctx),
+                    db_helper.get_all_evpn_advertised_ports(ctx)))
+            orphan_ls -= new_ls
+            orphan_hcg -= new_hcg
+            orphan_lsp -= new_lsp
+            orphan_advertised -= new_advertised
 
         routers_to_repair = set()
         for inst in db_instances:

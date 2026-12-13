@@ -2558,6 +2558,26 @@ class TestOvnNbSyncEVPN(base.TestOVNFunctionalBase):
         self._sync_evpn(n_lib_ovn_const.OVN_DB_SYNC_MODE_REPAIR)
         self._validate_evpn_objects_exist()
 
+    def test_evpn_sync_repair_created_during_sync(self):
+        synchronizer = evpn_db_sync.EvpnOvnSynchronizer(
+            self.plugin, self.mech_driver,
+            n_lib_ovn_const.OVN_DB_SYNC_MODE_REPAIR)
+        self.addCleanup(synchronizer.stop)
+        db_find_rows = synchronizer.ovn_nb_api.db_find_rows
+        created = []
+
+        def _create_and_find_rows(*args, **kwargs):
+            # The Neutron DB was already read when the sync reads OVN.
+            if not created:
+                created.append(True)
+                self._create_evpn_resources()
+            return db_find_rows(*args, **kwargs)
+
+        with mock.patch.object(synchronizer.ovn_nb_api, 'db_find_rows',
+                               side_effect=_create_and_find_rows):
+            synchronizer.do_sync()
+        self._validate_evpn_objects_exist()
+
     def test_evpn_sync_repair_missing_ls(self):
         self._create_evpn_resources()
         self._validate_evpn_objects_exist()

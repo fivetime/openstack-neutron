@@ -1552,12 +1552,12 @@ class TestResourcesDeletedDuringSync(
         not_found = idlutils.RowNotFound(
             table='Port_Group', col='name', match='pg_sg1')
         # The transactions: remove ACLs, add ACLs (twice failed), add ACLs.
-        commits = iter([None, not_found, not_found, None])
+        commits = [None, not_found, not_found, None]
 
         @contextlib.contextmanager
         def _transaction(*args, **kwargs):
             yield mock.Mock()
-            result = next(commits)
+            result = commits.pop(0)
             if result:
                 raise result
 
@@ -1570,7 +1570,7 @@ class TestResourcesDeletedDuringSync(
             sync.sync_acls(self.ctx)
 
         sync_pgs.assert_called_once_with(self.ctx)
-        self.assertRaises(StopIteration, next, commits)
+        self.assertEqual([], commits)
         added = [call.kwargs['port_group']
                  for call in nb_api.pg_acl_add.call_args_list]
         self.assertEqual(['pg_sg1', 'pg_sg2', 'pg_sg1', 'pg_sg2', 'pg_sg2'],

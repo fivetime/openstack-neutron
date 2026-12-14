@@ -13,6 +13,7 @@
 #    under the License.
 
 import collections
+import contextlib
 from unittest import mock
 
 from neutron_lib.api.definitions import portbindings
@@ -21,6 +22,7 @@ from neutron_lib import exceptions as n_exc
 from neutron_lib.ovn import constants as n_lib_ovn_const
 from neutron_lib.services.logapi import constants as log_const
 from oslo_utils import uuidutils
+from ovsdbapp.backend.ovs_idl import idlutils
 
 from neutron.common.ovn import acl
 from neutron.common.ovn import constants as ovn_const
@@ -736,7 +738,7 @@ class TestOvnNbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
 
         ovn_nb_synchronizer.do_sync()
 
-        create_port_groups_calls = [mock.call(**a)
+        create_port_groups_calls = [mock.call(may_exist=True, **a)
                                     for a in add_port_groups_list]
         self.assertEqual(
             len(add_port_groups_list),
@@ -1472,6 +1474,87 @@ class TestOvnSbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
                 hosts_in_neutron - set(hostname_with_physnets.keys())]
             ovn_driver.update_segment_host_mapping.assert_has_calls(
                 update_segment_host_mapping_calls, any_order=True)
+
+
+class TestResourcesDeletedDuringSync(
+        test_mech_driver.OVNMechanismDriverTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.synchronizer = ovn_db_sync.OvnNbSynchronizer(
+            self.plugin, self.mech_driver, 'repair')
+        self.synchronizer.core_plugin = mock.Mock()
+        self.synchronizer._ovn_client = mock.Mock()
+        self.ctx = mock.Mock()
+
+    def test__get_existing_ids(self):
+        getter = mock.Mock(return_value=[{'id': 'kept'}, {'id': 'other'}])
+        self.assertEqual(
+            {'kept'},
+            self.synchronizer._get_existing_ids(getter, self.ctx,
+                                                ['kept', 'deleted']))
+        getter.assert_called_once_with(self.ctx, filters={'id': mock.ANY})
+        self.assertCountEqual(['kept', 'deleted'],
+                              getter.call_args.kwargs['filters']['id'])
+
+    def test__get_existing_ids_nothing_to_create(self):
+        getter = mock.Mock()
+        self.assertEqual(
+            set(), self.synchronizer._get_existing_ids(getter, self.ctx, []))
+        getter.assert_not_called()
+
+    def test_sync_acls_port_group_deleted(self):
+        # "sg1" is deleted after its rules were read again: only the ACLs
+        # of its Port Group are left out.
+        sync = self.synchronizer
+        rules = [{'id': 'rule-%s' % sg_id, 'security_group_id': sg_id,
+                  'direction': 'ingress', 'ethertype': 'IPv4',
+                  'protocol': None, 'remote_ip_prefix': None,
+                  'remote_group_id': None, 'remote_address_group_id': None,
+                  'normalized_cidr': None,
+                  'port_range_min': None, 'port_range_max': None}
+                 for sg_id in ('sg1', 'sg2')]
+
+        def _get_rules(ctx, filters):
+            return [rule for rule in rules
+                    if rule['id'] in filters.get('id', []) or
+                    rule['security_group_id'] ==
+                    filters.get('security_group_id')]
+
+        sync.core_plugin.get_security_groups.return_value = [
+            {'id': 'sg1'}, {'id': 'sg2'}]
+        sync.core_plugin.get_security_group_rules.side_effect = _get_rules
+        sync.ovn_log_driver = mock.Mock()
+        nb_api = sync.ovn_nb_api
+        nb_api._tables = {'Logical_Switch': mock.Mock(rows={})}
+        nb_api.get_port_group.side_effect = (
+            lambda pg_name: None if pg_name == 'pg_sg1' else mock.Mock())
+        not_found = idlutils.RowNotFound(
+            table='Port_Group', col='name', match='pg_sg1')
+        # The transactions: remove ACLs, add ACLs (twice failed), add ACLs.
+        commits = iter([None, not_found, not_found, None])
+
+        @contextlib.contextmanager
+        def _transaction(*args, **kwargs):
+            yield mock.Mock()
+            result = next(commits)
+            if result:
+                raise result
+
+        nb_api.transaction.side_effect = _transaction
+        default_acls = acl.add_acls_for_drop_port_group(
+            ovn_const.OVN_DROP_PORT_GROUP_NAME)
+        with mock.patch.object(sync, '_get_acls_from_port_groups',
+                               return_value=default_acls), \
+                mock.patch.object(sync, 'sync_port_groups') as sync_pgs:
+            sync.sync_acls(self.ctx)
+
+        sync_pgs.assert_called_once_with(self.ctx)
+        self.assertRaises(StopIteration, next, commits)
+        added = [call.kwargs['port_group']
+                 for call in nb_api.pg_acl_add.call_args_list]
+        self.assertEqual(['pg_sg1', 'pg_sg2', 'pg_sg1', 'pg_sg2', 'pg_sg2'],
+                         added)
 
 
 class TestSyncFipDnatRules(test_mech_driver.OVNMechanismDriverTestCase):

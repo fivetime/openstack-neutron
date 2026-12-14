@@ -197,6 +197,29 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
 
         return self._get_new_ids(_get_router_ports, ctx, routers)
 
+    # NOTE: neutron-server keeps working while the databases are compared, and
+    # the Neutron database is read before the OVN one. A resource deleted in
+    # between is in what was read from Neutron but no longer in OVN, and must
+    # not be created again. Neutron deletes a resource from OVN before it
+    # commits the deletion, so reading Neutron again tells a deleted resource
+    # from a missing one.
+    def _get_existing_ids(self, getter, ctx, ids):
+        """Return the IDs that are still in the Neutron database.
+
+        :param getter: the plugin method that lists the resources.
+        :param ctx: neutron_lib.context.
+        :param ids: IDs read from Neutron but not found in OVN.
+        """
+        ids = set(ids)
+        if not ids:
+            return set()
+        existing_ids = ids & {res['id'] for res in
+                              getter(ctx, filters={'id': list(ids)})}
+        if ids - existing_ids:
+            LOG.info('Resources deleted during the sync, not creating them '
+                     'in OVN: %s', sorted(ids - existing_ids))
+        return existing_ids
+
     def sync_port_groups(self, ctx):
         """Sync Port Groups between neutron and NB.
 
@@ -234,6 +257,13 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
         remove_pgs.difference_update(
             utils.ovn_port_group_name(sg_id) for sg_id in self._get_new_ids(
                 self.core_plugin.get_security_groups, ctx, unknown_sgs))
+        existing_sgs = self._get_existing_ids(
+            self.core_plugin.get_security_groups, ctx,
+            [neutron_sgs[pg] for pg in add_pgs if pg in neutron_sgs])
+        # The drop Port Group is not a security group.
+        add_pgs = {pg for pg in add_pgs
+                   if pg not in neutron_sgs or
+                   neutron_sgs[pg] in existing_sgs}
 
         if add_pgs or remove_pgs:
             LOG.warning('Number of Port Groups to add: %d, remove: %d',
@@ -264,7 +294,9 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
                 for pg in add_pgs:
                     # If it's a security group PG, add the ext id
                     ext_ids = {ovn_const.OVN_SG_EXT_ID_KEY: neutron_sgs[pg]}
+                    # neutron-server may have created it by now.
                     txn.add(self.ovn_nb_api.pg_add(name=pg, acls=[],
+                                                may_exist=True,
                                                 external_ids=ext_ids))
                     # Add the ports belonging to the SG to this port group
                     for n_port in db_ports:
@@ -452,6 +484,12 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
                     neutron_default_acls.remove(na)
                     ovn_default_acls.remove(ovn_a)
                     break
+        # Do not add the ACLs of the rules deleted since Neutron was read.
+        existing_rules = self._get_existing_ids(
+            self.core_plugin.get_security_group_rules, ctx,
+            [acl[ovn_const.OVN_SG_RULE_EXT_ID_KEY] for acl in add_acls])
+        add_acls = [acl for acl in add_acls
+                    if acl[ovn_const.OVN_SG_RULE_EXT_ID_KEY] in existing_rules]
         neutron_acls = add_acls + neutron_default_acls
         ovn_acls = remove_acls + ovn_default_acls
         num_acls_to_add = len(neutron_acls)
@@ -509,6 +547,20 @@ class OvnNbSynchronizer(db_sync_base.BaseOvnDbSynchronizer):
                                         'exception is: %s', row_err)
                             self.sync_port_groups(ctx)
                             one_time_pg_resync = False
+                            continue
+                        # The security group was deleted during the sync.
+                        # Leave its ACLs out and add the other ones.
+                        missing_pgs = {
+                            acla['port_group'] for acla in neutron_acls
+                            if not self.ovn_nb_api.get_port_group(
+                                acla['port_group'])}
+                        if missing_pgs:
+                            LOG.warning('Port groups %s do not exist, not '
+                                        'adding their ACLs',
+                                        sorted(missing_pgs))
+                            neutron_acls = [
+                                acla for acla in neutron_acls
+                                if acla['port_group'] not in missing_pgs]
                             continue
                         LOG.error('Port group exception during ACL sync '
                                   'even after one more port group resync. '

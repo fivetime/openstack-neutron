@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    ``neutron-ovn-db-sync-util`` in ``repair`` mode no longer adds to OVN the
+    Port Group of a security group, or the ACL of a security group rule,
+    deleted while the tool was running. A security group deleted at that time
+    no longer prevents the tool from adding the ACLs of the other ones.

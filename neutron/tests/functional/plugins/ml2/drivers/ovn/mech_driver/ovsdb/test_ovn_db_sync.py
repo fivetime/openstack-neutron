@@ -2225,6 +2225,79 @@ class TestOvnNbSync(base.TestOVNFunctionalBase):
         self.assertEqual(['dnat_and_snat', 'snat'],
                          sorted(nat.type for nat in lrouter.nat))
 
+    def _sync_while_deleting(self, ovn_read, delete, sync):
+        """Sync the NB DB while neutron-server deletes resources.
+
+        :param ovn_read: the NB API method the sync reads OVN with, after it
+                         read Neutron.
+        :param delete: called once, right before the sync reads OVN.
+        :param sync: the name of the sync method to test.
+        """
+        nb_synchronizer = ovn_db_sync.OvnNbSynchronizer(
+            self.plugin, self.mech_driver,
+            n_lib_ovn_const.OVN_DB_SYNC_MODE_REPAIR)
+        real_read = getattr(nb_synchronizer.ovn_nb_api, ovn_read)
+        deleted = []
+
+        def _read(*args, **kwargs):
+            if not deleted:
+                deleted.append(True)
+                delete()
+            return real_read(*args, **kwargs)
+
+        with mock.patch.object(nb_synchronizer.ovn_nb_api, ovn_read,
+                               side_effect=_read):
+            getattr(nb_synchronizer, sync)(context.get_admin_context())
+        self.assertTrue(deleted)
+
+    def _create_sg_without_acls(self, name):
+        """Create a security group and remove its ACLs from OVN."""
+        req = self.new_create_request(
+            'security-groups', {'security_group': {'name': name}})
+        sg = self.deserialize(
+            self.fmt, req.get_response(self.api))['security_group']
+        rule_id = self._create_security_group_rule(sg['id'], 'ingress', 8050)
+        self.nb_api.pg_acl_del(
+            utils.ovn_port_group_name(sg['id'])).execute(check_error=True)
+        return sg, rule_id
+
+    def test_sync_acls_rule_deleted_during_sync(self):
+        _sg, rule_id = self._create_sg_without_acls('sg1')
+        self._validate_acls(should_match=False)
+
+        self._sync_while_deleting(
+            'db_list_rows',
+            lambda: self.plugin.delete_security_group_rule(
+                context.get_admin_context(), rule_id),
+            'sync_acls')
+        # The ACLs of the other rules are added, the one of the deleted rule
+        # is not.
+        self._validate_acls()
+
+    def test_sync_acls_security_group_deleted_during_sync(self):
+        sg1, _rule_id = self._create_sg_without_acls('sg1')
+        self._create_sg_without_acls('sg2')
+        self._validate_acls(should_match=False)
+
+        self._sync_while_deleting(
+            'db_list_rows',
+            lambda: self._delete('security-groups', sg1['id'], as_admin=True),
+            'sync_acls')
+        # The ACLs of the second security group are added.
+        self._validate_acls()
+
+    def test_sync_port_groups_deleted_during_sync(self):
+        sg, _rule_id = self._create_sg_without_acls('sg1')
+        pg_name = utils.ovn_port_group_name(sg['id'])
+        self.nb_api.pg_del(pg_name).execute(check_error=True)
+
+        self._sync_while_deleting(
+            'db_list_rows',
+            lambda: self._delete('security-groups', sg['id'], as_admin=True),
+            'sync_port_groups')
+        self.assertIsNone(
+            self.nb_api.lookup('Port_Group', pg_name, default=None))
+
 
 class TestOvnSbSync(base.TestOVNFunctionalBase):
 

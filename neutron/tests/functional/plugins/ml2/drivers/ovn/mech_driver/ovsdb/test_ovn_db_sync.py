@@ -2298,6 +2298,78 @@ class TestOvnNbSync(base.TestOVNFunctionalBase):
         self.assertIsNone(
             self.nb_api.lookup('Port_Group', pg_name, default=None))
 
+    def test_sync_networks_and_ports_deleted_during_sync(self):
+        net1 = self._make_network(self.fmt, 'n1', True)['network']
+        self._create_subnet(self.fmt, net1['id'], '10.0.0.0/24')
+        net2 = self._make_network(self.fmt, 'n2', True)['network']
+        ports = [self._make_port(self.fmt, net1['id'], name=name,
+                                 device_owner='compute:None')['port']
+                 for name in ('p1', 'p2')]
+        with self.nb_api.transaction(check_error=True) as txn:
+            txn.add(self.nb_api.ls_del(utils.ovn_name(net2['id'])))
+            for port in ports:
+                txn.add(self.nb_api.lsp_del(port['id']))
+
+        def _delete():
+            self._delete('ports', ports[0]['id'], as_admin=True)
+            self._delete('networks', net2['id'], as_admin=True)
+
+        self._sync_while_deleting(
+            'get_all_dhcp_options', _delete,
+            'sync_networks_ports_and_dhcp_opts')
+        self.assertIsNone(self.nb_api.lookup(
+            'Logical_Switch', utils.ovn_name(net2['id']), default=None))
+        self.assertIsNone(self.nb_api.lookup(
+            'Logical_Switch_Port', ports[0]['id'], default=None))
+        # The port that was not deleted is created.
+        self.assertIsNotNone(self.nb_api.lookup(
+            'Logical_Switch_Port', ports[1]['id'], default=None))
+
+    def test_sync_routers_deleted_during_sync(self):
+        net = self._make_network(self.fmt, 'n1', True)['network']
+        subnets = [
+            self.deserialize(self.fmt, self._create_subnet(
+                self.fmt, net['id'], cidr))['subnet']
+            for cidr in ('10.10.0.0/24', '10.11.0.0/24')]
+        routers = [
+            self.l3_plugin.create_router(self.context, {'router': {
+                'name': name, 'admin_state_up': True,
+                'project_id': self._project_id}})
+            for name in ('r1', 'r2', 'r3')]
+        rports = [
+            self.l3_plugin.add_router_interface(
+                self.context, routers[0]['id'],
+                {'subnet_id': subnet['id']})['port_id']
+            for subnet in subnets]
+        with self.nb_api.transaction(check_error=True) as txn:
+            for router in routers[1:]:
+                txn.add(self.nb_api.lr_del(utils.ovn_name(router['id'])))
+            for rport in rports:
+                txn.add(self.nb_api.lrp_del(
+                    utils.ovn_lrouter_port_name(rport)))
+
+        def _delete():
+            self.l3_plugin.delete_router(self.context, routers[1]['id'])
+            self.l3_plugin.remove_router_interface(
+                self.context, routers[0]['id'], {'port_id': rports[0]})
+
+        self._sync_while_deleting(
+            'get_all_logical_routers_with_rports', _delete,
+            'sync_routers_and_rports')
+        self.assertIsNone(self.nb_api.lookup(
+            'Logical_Router', utils.ovn_name(routers[1]['id']),
+            default=None))
+        self.assertIsNone(self.nb_api.lookup(
+            'Logical_Router_Port', utils.ovn_lrouter_port_name(rports[0]),
+            default=None))
+        # The router and the router port that were not deleted are created.
+        self.assertIsNotNone(self.nb_api.lookup(
+            'Logical_Router', utils.ovn_name(routers[2]['id']),
+            default=None))
+        self.assertIsNotNone(self.nb_api.lookup(
+            'Logical_Router_Port', utils.ovn_lrouter_port_name(rports[1]),
+            default=None))
+
 
 class TestOvnSbSync(base.TestOVNFunctionalBase):
 

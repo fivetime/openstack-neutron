@@ -514,6 +514,11 @@ class TestOvnNbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
                     return self.ports
                 ports = [port for port in self.ports if
                          all(port[k] in v for k, v in filters.items())]
+                if 'id' in filters:
+                    # The router ports are read again before they are
+                    # created in OVN.
+                    ports += [port for port in self.get_sync_router_ports
+                              if port['id'] in filters['id']]
                 return ports
 
             return wrapper
@@ -1475,6 +1480,21 @@ class TestOvnSbSyncML2(test_mech_driver.OVNMechanismDriverTestCase):
             ovn_driver.update_segment_host_mapping.assert_has_calls(
                 update_segment_host_mapping_calls, any_order=True)
 
+    def test_ovn_sb_sync_gateway_port_deleted(self):
+        ovn_sb_synchronizer = ovn_db_sync.OvnSbSynchronizer(
+            self.plugin, self.mech_driver,
+            n_lib_ovn_const.OVN_DB_SYNC_MODE_REPAIR)
+        ovn_sb_synchronizer.l3_plugin = mock.Mock()
+        schedule = ovn_sb_synchronizer.l3_plugin.schedule_unhosted_gateways
+        schedule.side_effect = idlutils.RowNotFound(
+            table='Logical_Router_Port', col='name', match='lrp-port1')
+        with mock.patch.object(ovn_db_sync.utils, 'is_ovn_l3',
+                               return_value=True), \
+                mock.patch.object(ovn_sb_synchronizer,
+                                  'sync_hostname_and_physical_networks'):
+            ovn_sb_synchronizer.do_sync()
+        schedule.assert_called_once_with()
+
 
 class TestResourcesDeletedDuringSync(
         test_mech_driver.OVNMechanismDriverTestCase):
@@ -1555,6 +1575,32 @@ class TestResourcesDeletedDuringSync(
                  for call in nb_api.pg_acl_add.call_args_list]
         self.assertEqual(['pg_sg1', 'pg_sg2', 'pg_sg1', 'pg_sg2', 'pg_sg2'],
                          added)
+
+    def test_sync_fips_deleted(self):
+        create_fip = self.synchronizer._ovn_client._create_or_update_floatingip
+        create_fip.side_effect = [n_exc.NotFound(), None]
+        txn = mock.Mock()
+        self.synchronizer._add_fips_update_txn(
+            self.ctx, txn,
+            [{'id': 'r1', 'add': [{'id': 'fip1'}, {'id': 'fip2'}],
+              'del': []}])
+        create_fip.assert_has_calls([
+            mock.call(self.ctx, {'id': 'fip1'}, txn=txn),
+            mock.call(self.ctx, {'id': 'fip2'}, txn=txn)])
+
+    def test_sync_metadata_ports_network_deleted(self):
+        sync = self.synchronizer
+        sync.core_plugin.get_networks.return_value = [
+            {'id': 'net1'}, {'id': 'net2'}]
+        sync.core_plugin.get_ports.return_value = []
+        sync._ovn_client.create_metadata_port.side_effect = [
+            n_exc.NetworkNotFound(net_id='net1'), None]
+        with mock.patch.object(ovn_db_sync.ovn_conf,
+                               'is_ovn_metadata_enabled', return_value=True):
+            sync._sync_metadata_ports(self.ctx, {})
+        self.assertEqual(2, sync._ovn_client.create_metadata_port.call_count)
+        sync._ovn_client.update_metadata_port.assert_called_once_with(
+            self.ctx, {'id': 'net2'})
 
 
 class TestSyncFipDnatRules(test_mech_driver.OVNMechanismDriverTestCase):

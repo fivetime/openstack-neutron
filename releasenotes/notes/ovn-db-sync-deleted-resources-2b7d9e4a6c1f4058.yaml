@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    ``neutron-ovn-db-sync-util`` no longer fails when a network, a port, a
+    router, a router port or a floating IP is deleted while the tool is
+    running. In ``repair`` mode these resources are no longer created in OVN
+    after their deletion.
